@@ -20,7 +20,8 @@ I architect and ship production multi-tenant SaaS platforms, white-label web & m
 - Built responsive (`100dvh` mobile-first) interactive consumer web experiences validated with Playwright and Maestro E2E gates.
 
 ### Open-Source Supply-Chain Security
-- **[`font-worm-guard`](https://github.com/DeployStarshipMatt/font-worm-guard)** *(Public)* — Static scanner and automated CI gate for detecting hidden prompt/code injections and supply-chain tampering in frontend/backend repositories.
+- **[`cicd-prescan-guard`](https://github.com/DeployStarshipMatt/cicd-prescan-guard)** *(Public · MIT)* — Free, zero-dependency NSA/CISA CI/CD, Git `pre-push`, SARIF, and supply-chain security scanner (GitHub Action + SHA-256 Reference Integrity Manifest attestation).
+- **[`font-worm-guard`](https://github.com/DeployStarshipMatt/font-worm-guard)** *(Public · MIT)* — Static scanner and automated CI gate for detecting forged font containers and supply-chain tampering in repositories.
 
 ---
 
