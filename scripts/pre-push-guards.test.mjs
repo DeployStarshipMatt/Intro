@@ -295,4 +295,48 @@ describe("guard scripts", () => {
     assert.equal(res.code, 1);
     assert.match(res.out, /fake-font-magic/);
   });
+
+  it("repository workflows pass pre-scan with every third-party action pinned to a 40-char SHA", async () => {
+    const wfRoot = fs.mkdtempSync(path.join(SANDBOX, "repo-wf-"));
+    const srcDir = path.join(REPO, ".github", "workflows");
+    const dstDir = path.join(wfRoot, ".github", "workflows");
+    fs.cpSync(srcDir, dstDir, { recursive: true });
+    const files = fs.readdirSync(dstDir).filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"));
+    assert.ok(files.length >= 5, `expected workflow files in ${srcDir}`);
+
+    const scan = path.join(REPO, "scripts/nsa_cicd_prescan.py");
+    const res = await run("python3", ["-B", scan, "--repo", wfRoot, "--mode", "full", "--strict", "--json"], SANDBOX);
+    const report = JSON.parse(res.out);
+    assert.equal(res.code, 0, res.out);
+    assert.equal(report.status, "PASS");
+    assert.equal(report.findingCount, 0);
+    assert.deepEqual(report.findings.filter((f) => f.ruleId === "NSA-GHA-01"), []);
+  });
+
+  it("pre-scan enforces exact 40-char hex SHA pinning for NSA-GHA-01", async () => {
+    const wfRoot = fs.mkdtempSync(path.join(SANDBOX, "gha01-"));
+    const wfPath = path.join(wfRoot, WF);
+    fs.mkdirSync(path.dirname(wfPath), { recursive: true });
+    fs.writeFileSync(
+      wfPath,
+      workflow(
+        `actions/checkout@${PINNED} # v2`,
+        "./local-action",
+        "actions/checkout@v2",
+        `actions/checkout@${"a".repeat(39)}`,
+        `actions/checkout@${"a".repeat(41)}`,
+        `actions/checkout@${"g".repeat(40)}`,
+        '"skills/action-update-step@v1"',
+      ),
+    );
+
+    const scan = path.join(REPO, "scripts/nsa_cicd_prescan.py");
+    const res = await run("python3", ["-B", scan, "--repo", wfRoot, "--mode", "full", "--strict", "--json"], SANDBOX);
+    const report = JSON.parse(res.out);
+    assert.equal(res.code, 1, res.out);
+    assert.equal(report.status, "FAIL");
+    assert.equal(report.findingCount, 5);
+    assert.ok(report.findings.every((f) => f.ruleId === "NSA-GHA-01" && f.severity === "high"));
+    assert.deepEqual(report.findings.map((f) => f.line), [10, 11, 12, 13, 14]);
+  });
 });
