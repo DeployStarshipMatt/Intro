@@ -43,12 +43,12 @@ function run(cmd, args, cwd, env = ENV) {
 
 function toolPathWithout(missing) {
   const bin = fs.mkdtempSync(path.join(SANDBOX, "bin-"));
-  for (const tool of ["sh", "git", "mktemp", "rm", "mkdir", "grep", "sed", "cat", "python3", "node"]) {
-    const found = ENV.PATH.split(path.delimiter).map((dir) => path.join(dir, tool)).find((file) => fs.existsSync(file));
+  const dirs = ENV.PATH.split(path.delimiter);
+  for (const tool of ["sh", "git", "git-receive-pack", "mktemp", "rm", "mkdir", "grep", "sed", "cat", "python3", "node"]) {
+    const found = dirs.map((dir) => path.join(dir, tool)).find((file) => fs.existsSync(file));
     assert.ok(found, `${tool} is needed by this test`);
-    if (tool !== missing) {
-      fs.symlinkSync(found, path.join(bin, tool));
-    }
+    if (tool === "git") dirs.push(...["../libexec/git-core", "../lib/git-core"].map((rel) => path.resolve(path.dirname(fs.realpathSync(found)), rel)));
+    if (tool !== missing) fs.symlinkSync(found, path.join(bin, tool));
   }
   return bin;
 }
