@@ -339,4 +339,199 @@ describe("guard scripts", () => {
     assert.ok(report.findings.every((f) => f.ruleId === "NSA-GHA-01" && f.severity === "high"));
     assert.deepEqual(report.findings.map((f) => f.line), [10, 11, 12, 13, 14]);
   });
+
+  it("pre-scan --generate-rim and --verify-rim protect both guard scripts and detect tampering or deletion", async () => {
+    const root = fs.mkdtempSync(path.join(SANDBOX, "rim-ok-"));
+    for (const name of GUARD_FILES) {
+      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+      fs.copyFileSync(path.join(REPO, name), path.join(root, name));
+    }
+    fs.mkdirSync(path.join(root, ".github", "workflows"), { recursive: true });
+    fs.writeFileSync(path.join(root, WF), workflow(`actions/checkout@${PINNED}`));
+
+    const scan = path.join(REPO, "scripts/nsa_cicd_prescan.py");
+    const rimFile = path.join(SANDBOX, "rim-ok.json");
+    const gen = await run("python3", ["-B", scan, "--repo", root, "--generate-rim", rimFile, "--json"], SANDBOX);
+    assert.equal(gen.code, 0, gen.out);
+    const manifest = JSON.parse(gen.out);
+    assert.equal(manifest.algorithm, "sha256");
+    for (const expected of [...GUARD_FILES, WF]) {
+      assert.match(manifest.files[expected] ?? "", /^[0-9a-f]{64}$/, expected);
+    }
+
+    const ok = await run("python3", ["-B", scan, "--repo", root, "--verify-rim", rimFile, "--strict", "--json"], SANDBOX);
+    assert.equal(ok.code, 0, ok.out);
+    assert.equal(JSON.parse(ok.out).status, "PASS");
+
+    // Tamper with scripts/supply-chain-guard.mjs and delete the workflow.
+    fs.appendFileSync(path.join(root, "scripts/supply-chain-guard.mjs"), "\n// tampered\n");
+    fs.rmSync(path.join(root, WF));
+    const bad = await run("python3", ["-B", scan, "--repo", root, "--verify-rim", rimFile, "--strict", "--json"], SANDBOX);
+    assert.equal(bad.code, 1, bad.out);
+    const report = JSON.parse(bad.out);
+    assert.equal(report.status, "FAIL");
+    const rimFindings = report.findings.filter((f) => f.ruleId === "NSA-RIM-01" && f.severity === "critical");
+    assert.equal(rimFindings.length, 2, bad.out);
+    assert.ok(rimFindings.some((f) => f.file === "scripts/supply-chain-guard.mjs" && /SHA-256 mismatch/.test(f.message)));
+    assert.ok(rimFindings.some((f) => f.file === WF && /missing/.test(f.message)));
+  });
+
+  it("pre-scan --verify-rim fails closed on missing, malformed, invalid-digest, and traversal manifests", async () => {
+    const root = fs.mkdtempSync(path.join(SANDBOX, "rim-bad-"));
+    const outside = path.join(SANDBOX, "outside-secret.txt");
+    fs.writeFileSync(outside, "outside\n");
+    fs.symlinkSync(outside, path.join(root, "escape-link.txt"));
+    const scan = path.join(REPO, "scripts/nsa_cicd_prescan.py");
+    const runVerify = async (rimPath) => {
+      const res = await run("python3", ["-B", scan, "--repo", root, "--verify-rim", rimPath, "--strict", "--json"], SANDBOX);
+      assert.equal(res.code, 1, `expected FAIL for ${rimPath}: ${res.out}`);
+      const report = JSON.parse(res.out);
+      assert.equal(report.status, "FAIL");
+      assert.ok(report.findings.some((f) => f.ruleId === "NSA-RIM-01" && f.severity === "critical"), res.out);
+      return report;
+    };
+
+    // Missing manifest and directory path must fail closed (never silently PASS).
+    await runVerify(path.join(SANDBOX, "does-not-exist-rim.json"));
+    await runVerify(root);
+
+    // Malformed JSON, non-object JSON, missing files map, and unsupported algorithm.
+    const badPayloads = [
+      "{not-json",
+      "[]",
+      "null",
+      JSON.stringify({ schemaVersion: "1.0" }),
+      JSON.stringify({ schemaVersion: "1.0", algorithm: "md5", files: {} }),
+    ];
+    for (let i = 0; i < badPayloads.length; i += 1) {
+      const p = path.join(SANDBOX, `bad-rim-${i}.json`);
+      fs.writeFileSync(p, badPayloads[i]);
+      await runVerify(p);
+    }
+
+    // Traversal paths, absolute path, symlink escape, and non-SHA-256 digest.
+    const sha64 = "b".repeat(64);
+    const traversalRim = path.join(SANDBOX, "traversal-rim.json");
+    fs.writeFileSync(
+      traversalRim,
+      JSON.stringify({
+        schemaVersion: "1.0",
+        algorithm: "sha256",
+        files: {
+          "../outside-secret.txt": sha64,
+          [outside]: sha64,
+          "escape-link.txt": sha64,
+          "valid.txt": "not-a-sha256",
+        },
+      }),
+    );
+    const report = await runVerify(traversalRim);
+    assert.equal(report.findingCount, 4, JSON.stringify(report.findings));
+  });
+
+  it("pre-scan rejects missing or directory --outgoing-patch paths", async () => {
+    const scan = path.join(REPO, "scripts/nsa_cicd_prescan.py");
+    const missing = await run("python3", ["-B", scan, "--repo", SANDBOX, "--outgoing-patch", path.join(SANDBOX, "nope.patch")], SANDBOX);
+    const dirPath = await run("python3", ["-B", scan, "--repo", SANDBOX, "--outgoing-patch", SANDBOX], SANDBOX);
+    for (const res of [missing, dirPath]) {
+      assert.notEqual(res.code, 0, res.out);
+      assert.match(res.out, /not a file/);
+    }
+  });
+
+  it("pre-scan enforces NSA-GHA-02/03/04 without false positives on comments or env-bound multiline runs", async () => {
+    const root = fs.mkdtempSync(path.join(SANDBOX, "gha-rules-"));
+    const writeWf = (name, lines) => {
+      const p = path.join(root, ".github", "workflows", name);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, `${lines.join("\n")}\n`);
+    };
+
+    // Safe workflow: commented write-all + real read permissions + multiline `- run: |` followed by `env:` binding.
+    writeWf("safe.yml", [
+      "name: safe",
+      "on: issues",
+      "# permissions: write-all",
+      "permissions:",
+      "  contents: read",
+      "jobs:",
+      "  greet:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: |",
+      '          echo "$ISSUE_TITLE"',
+      "        env:",
+      "          ISSUE_TITLE: ${{ github.event.issue.title }}",
+    ]);
+
+    // Unsafe workflow: only commented `# permissions:`, pull_request_target + PR head checkout, and raw run interpolation.
+    writeWf("unsafe.yml", [
+      "name: unsafe",
+      "on:",
+      "  pull_request_target:",
+      "# permissions: read",
+      "jobs:",
+      "  bad:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      `      - uses: actions/checkout@${PINNED}`,
+      "        with:",
+      "          ref: ${{ github.event.pull_request.head.sha }}",
+      "      - run: echo ${{ github.event.issue.title }}",
+      "      - run: |",
+      "          echo ${{ github.head_ref }}",
+    ]);
+
+    // Broad write-all permissions.
+    writeWf("write-all.yml", [
+      "name: broad",
+      "on: push",
+      "permissions: write-all",
+      "jobs:",
+      "  a:",
+      "    runs-on: ubuntu-latest",
+      "    steps:",
+      "      - run: echo ok",
+    ]);
+
+    const scan = path.join(REPO, "scripts/nsa_cicd_prescan.py");
+    const res = await run("python3", ["-B", scan, "--repo", root, "--mode", "full", "--strict", "--json"], SANDBOX);
+    assert.equal(res.code, 1, res.out);
+    const report = JSON.parse(res.out);
+    assert.deepEqual(report.findings.filter((f) => path.basename(f.file) === "safe.yml"), []);
+    const byFileRule = report.findings.map((f) => `${path.basename(f.file)}:${f.ruleId}:${f.severity}`);
+    assert.ok(byFileRule.includes("unsafe.yml:NSA-GHA-02:high"), res.out);
+    assert.ok(byFileRule.includes("unsafe.yml:NSA-GHA-03:critical"), res.out);
+    assert.equal(byFileRule.filter((x) => x === "unsafe.yml:NSA-GHA-04:critical").length, 2, res.out);
+    assert.ok(byFileRule.includes("write-all.yml:NSA-GHA-02:critical"), res.out);
+  });
+
+  it("pre-scan detects code secrets, webshells, obsolete TLS, and missing lockfiles without leaking secret values", async () => {
+    const root = fs.mkdtempSync(path.join(SANDBOX, "code-rules-"));
+    const ghToken = ["ghp_", "0123456789abcdefghij"].join("");
+    fs.writeFileSync(
+      path.join(root, "app.js"),
+      [
+        `const token = "${ghToken}";`,
+        `const example = "${FAKE_KEY}_EXAMPLE";`,
+        'eval(atob("YWxlcnQoMSk="));',
+        "const tlsOpts = { rejectUnauthorized: false };",
+      ].join("\n"),
+    );
+    fs.writeFileSync(path.join(root, "app.test.js"), `const ignored = "${ghToken}";\n`);
+    fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: { leftpad: "1.0.0" } }));
+
+    const scan = path.join(REPO, "scripts/nsa_cicd_prescan.py");
+    const res = await run("python3", ["-B", scan, "--repo", root, "--mode", "full", "--strict", "--json"], SANDBOX);
+    assert.equal(res.code, 1, res.out);
+    assert.ok(!res.out.includes(ghToken), "must never print credential value");
+    const report = JSON.parse(res.out);
+    const rules = new Set(report.findings.map((f) => `${f.file}:${f.ruleId}:${f.severity}`));
+    assert.ok(rules.has("app.js:NSA-SEC-01:critical"), res.out);
+    assert.ok(rules.has("app.js:NSA-WS-01:critical"), res.out);
+    assert.ok(rules.has("app.js:NSA-TLS-01:high"), res.out);
+    assert.ok(rules.has("package.json:NSA-SUP-01:medium"), res.out);
+    assert.equal(report.findings.filter((f) => f.file === "app.test.js").length, 0);
+    assert.equal(report.findings.filter((f) => f.ruleId === "NSA-SEC-01").length, 1);
+  });
 });

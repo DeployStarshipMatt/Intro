@@ -25,6 +25,10 @@ SCAN_CODE_EXTS = {
 }
 
 _SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SHA64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_PERMISSIONS_KEY_RE = re.compile(r"^\s*permissions\s*:", re.M)
+_PERMISSIONS_WRITE_ALL_RE = re.compile(r"^\s*permissions\s*:\s*write-all\b", re.M)
+_RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)run:\s*")
 _USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)['\"]?")
 _UNTRUSTED_CTX_RE = re.compile(
     r"\$\{\{\s*github\.event\.(?:issue|pull_request|comment|discussion|review|pages|head_commit)\.(?:title|body|name|label|message|head_ref|login)[^}]*\}\}"
@@ -83,7 +87,7 @@ def scan_github_workflows(repo: Path) -> list[dict]:
         lines = yml.read_text(encoding="utf-8", errors="ignore").splitlines()
         full_txt = "\n".join(lines)
 
-        if "permissions:" not in full_txt:
+        if not _PERMISSIONS_KEY_RE.search(full_txt):
             findings.append({
                 "ruleId": "NSA-GHA-02",
                 "severity": "high",
@@ -92,14 +96,14 @@ def scan_github_workflows(repo: Path) -> list[dict]:
                 "message": "Workflow missing explicit least-privilege `permissions:` block.",
                 "evidence": [],
             })
-        elif re.search(r"permissions:\s*write-all\b", full_txt):
+        elif _PERMISSIONS_WRITE_ALL_RE.search(full_txt):
             findings.append({
                 "ruleId": "NSA-GHA-02",
                 "severity": "critical",
                 "file": rel,
                 "line": 1,
                 "message": "Workflow grants broad `permissions: write-all`; scope tokens strictly per job.",
-                "evidence": _evidence(lines, r"permissions:\s*write-all\b"),
+                "evidence": _evidence(lines, r"^\s*permissions\s*:\s*write-all\b"),
             })
 
         has_pr_target = bool(re.search(r"^\s*pull_request_target\s*:", full_txt, re.M))
@@ -136,9 +140,10 @@ def scan_github_workflows(repo: Path) -> list[dict]:
                             "message": f"Third-party action `{action_name}@{tag}` is not pinned to a 40-char commit SHA.",
                         })
 
-            if re.match(r"^\s*(?:-\s*)?run:\s*", line):
-                in_run_block = bool(re.match(r"^\s*(?:-\s*)?run:\s*(?:[|>][+-]?\d*[+-]?)?\s*(?:#.*)?$", line))
-                run_indent = indent
+            m_run = _RUN_KEY_RE.match(line)
+            if m_run:
+                in_run_block = bool(re.match(r"^\s*(?:-\s+)?run:\s*(?:[|>][+-]?\d*[+-]?)?\s*(?:#.*)?$", line))
+                run_indent = len(m_run.group(1))
                 if _UNTRUSTED_CTX_RE.search(line):
                     findings.append({
                         "ruleId": "NSA-GHA-04",
@@ -406,6 +411,7 @@ def _rim_targets(repo: Path) -> list[Path]:
         ".github/workflows/*.yml",
         ".github/workflows/*.yaml",
         "scripts/nsa_cicd_prescan.py",
+        "scripts/supply-chain-guard.mjs",
         ".githooks/pre-push",
         "package-lock.json",
         "pyproject.toml",
@@ -414,11 +420,27 @@ def _rim_targets(repo: Path) -> list[Path]:
     return [p for p in targets if p.is_file()]
 
 
+def _is_safe_rim_relpath(rel: object) -> bool:
+    if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel:
+        return False
+    p = Path(rel)
+    if not p.parts or p.is_absolute() or ".." in p.parts:
+        return False
+    return True
+
+
 def generate_rim(repo: Path, out_path: Path) -> dict:
+    repo_root = repo.resolve()
     entries = {}
-    for fp in _rim_targets(repo):
-        rel = str(fp.relative_to(repo)).replace("\\", "/")
-        entries[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    for fp in _rim_targets(repo_root):
+        try:
+            resolved_fp = fp.resolve()
+        except OSError:
+            continue
+        if not resolved_fp.is_relative_to(repo_root):
+            continue
+        rel = fp.relative_to(repo_root).as_posix()
+        entries[rel] = hashlib.sha256(resolved_fp.read_bytes()).hexdigest()
     manifest = {"schemaVersion": "1.0", "algorithm": "sha256", "files": entries}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -427,20 +449,112 @@ def generate_rim(repo: Path, out_path: Path) -> dict:
 
 def verify_rim(repo: Path, rim_path: Path) -> list[dict]:
     findings: list[dict] = []
+    manifest_name = rim_path.name or str(rim_path)
     if not rim_path.is_file():
-        return findings
-    data = json.loads(rim_path.read_text(encoding="utf-8"))
-    expected = data.get("files") if isinstance(data, dict) else {}
-    if not isinstance(expected, dict):
-        return [{"ruleId": "NSA-RIM-01", "severity": "critical", "file": str(rim_path.name), "line": 1, "message": "Malformed RIM manifest."}]
+        return [{
+            "ruleId": "NSA-RIM-01",
+            "severity": "critical",
+            "file": manifest_name,
+            "line": 1,
+            "message": "RIM manifest is missing or not a regular file.",
+        }]
+    try:
+        data = json.loads(rim_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return [{
+            "ruleId": "NSA-RIM-01",
+            "severity": "critical",
+            "file": manifest_name,
+            "line": 1,
+            "message": "RIM manifest is unreadable or not valid JSON.",
+        }]
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return [{
+            "ruleId": "NSA-RIM-01",
+            "severity": "critical",
+            "file": manifest_name,
+            "line": 1,
+            "message": "Malformed RIM manifest.",
+        }]
+    algo = data.get("algorithm")
+    if algo is not None and algo != "sha256":
+        return [{
+            "ruleId": "NSA-RIM-01",
+            "severity": "critical",
+            "file": manifest_name,
+            "line": 1,
+            "message": "Unsupported RIM hash algorithm; expected sha256.",
+        }]
+    expected = data["files"]
+    repo_root = repo.resolve()
     for rel, exp_sha in sorted(expected.items()):
-        fp = repo / rel
-        if not fp.is_file():
-            findings.append({"ruleId": "NSA-RIM-01", "severity": "critical", "file": rel, "line": 1, "message": "Protected file recorded in RIM is missing."})
+        if not _is_safe_rim_relpath(rel):
+            findings.append({
+                "ruleId": "NSA-RIM-01",
+                "severity": "critical",
+                "file": rel if isinstance(rel, str) else manifest_name,
+                "line": 1,
+                "message": "RIM entry path is invalid or escapes the repository root.",
+            })
             continue
-        actual = hashlib.sha256(fp.read_bytes()).hexdigest()
-        if actual != exp_sha:
-            findings.append({"ruleId": "NSA-RIM-01", "severity": "critical", "file": rel, "line": 1, "message": f"SHA-256 mismatch against RIM baseline ({actual[:12]} != {str(exp_sha)[:12]})."})
+        if not isinstance(exp_sha, str) or not _SHA64_RE.match(exp_sha):
+            findings.append({
+                "ruleId": "NSA-RIM-01",
+                "severity": "critical",
+                "file": rel,
+                "line": 1,
+                "message": "Invalid SHA-256 digest in RIM manifest.",
+            })
+            continue
+        fp = repo_root / rel
+        try:
+            resolved_fp = fp.resolve()
+        except OSError:
+            findings.append({
+                "ruleId": "NSA-RIM-01",
+                "severity": "critical",
+                "file": rel,
+                "line": 1,
+                "message": "Protected file recorded in RIM cannot be resolved.",
+            })
+            continue
+        if not resolved_fp.is_relative_to(repo_root):
+            findings.append({
+                "ruleId": "NSA-RIM-01",
+                "severity": "critical",
+                "file": rel,
+                "line": 1,
+                "message": "RIM entry resolves outside the repository root.",
+            })
+            continue
+        if not resolved_fp.is_file():
+            findings.append({
+                "ruleId": "NSA-RIM-01",
+                "severity": "critical",
+                "file": rel,
+                "line": 1,
+                "message": "Protected file recorded in RIM is missing.",
+            })
+            continue
+        try:
+            actual = hashlib.sha256(resolved_fp.read_bytes()).hexdigest()
+        except OSError:
+            findings.append({
+                "ruleId": "NSA-RIM-01",
+                "severity": "critical",
+                "file": rel,
+                "line": 1,
+                "message": "Protected file recorded in RIM cannot be read.",
+            })
+            continue
+        if actual != exp_sha.lower():
+            findings.append({
+                "ruleId": "NSA-RIM-01",
+                "severity": "critical",
+                "file": rel,
+                "line": 1,
+                "message": f"SHA-256 mismatch against RIM baseline ({actual[:12]} != {exp_sha.lower()[:12]}).",
+            })
     return findings
 
 
@@ -503,7 +617,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     rim_path = Path(args.verify_rim).resolve() if args.verify_rim else None
-    patch = Path(args.outgoing_patch).read_bytes() if args.outgoing_patch else b""
+    patch = b""
+    if args.outgoing_patch:
+        patch_path = Path(args.outgoing_patch).resolve()
+        if not patch_path.is_file():
+            ap.error(f"not a file: {patch_path}")
+        patch = patch_path.read_bytes()
     report = run_prescan(repo, mode=args.mode, rim_path=rim_path, baselines=baselines, patch=patch)
     if args.json:
         print(json.dumps(report, indent=2))
